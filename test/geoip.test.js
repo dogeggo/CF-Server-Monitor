@@ -11,9 +11,29 @@ import { clearServerDetailCache, clearLatestMetricsCache } from '../src/utils/ca
 import { clearGeoIpCache, publicGeoIp, getRegionLookup } from '../src/utils/geoip.js';
 import { loadSiteSettings, saveSiteOptions } from '../src/utils/settings.js';
 
+// 真正在 workerd 内构造对外请求，仅在请求离开运行时之后模拟 IP.SB 响应。
+const outbound = [];
 const mf = new Miniflare({
+  compatibilityDate: '2024-12-01',
+  compatibilityFlags: ['nodejs_compat'],
   modules: true,
-  script: 'export default { fetch() { return new Response("OK"); } }',
+  modulesRules: [{ type: 'ESModule', include: ['**/*.js'] }],
+  scriptPath: 'geoip-runtime-test.mjs',
+  script: `
+    import { getRegionLookup } from './src/utils/geoip.js';
+    export default {
+      async fetch(request, env) {
+        const lookup = await getRegionLookup(env.DB, await request.json());
+        return Response.json(lookup.refresh ? await lookup.refresh() : lookup.region);
+      }
+    };
+  `,
+  outboundService(request) {
+    outbound.push(request.url);
+    const address = new URL(request.url).pathname.split('/').pop();
+    if (address === '1.1.1.1') return Response.redirect('https://example.org/redirect');
+    return answer(address, address === '223.5.5.5' ? 'CN' : 'US');
+  },
   d1Databases: { DB: 'geoip-test' }
 });
 const db = await mf.getD1Database('DB');
@@ -30,6 +50,7 @@ await db.prepare("INSERT INTO servers (id, name, history_partition_id) VALUES ('
 
 beforeEach(async () => {
   calls.length = 0;
+  outbound.length = 0;
   tasks.length = 0;
   clearGeoIpCache();
   clearServerDetailCache();
@@ -63,6 +84,17 @@ async function report(metrics, timestamp = Date.now()) {
 const latest = () => db.prepare('SELECT region, ip_v4, ip_v6 FROM metrics_history ORDER BY id DESC LIMIT 1').first();
 const detail = async () => (await handleServerAPI(new Request('https://example.test/api/server?id=demo'), env, { is_public: 'true' })).json();
 const dashboard = async () => (await handleServersAPI(new Request('https://example.test/api/servers'), env, { is_public: 'true' })).json();
+
+test('部署兼容日期下 workerd 能按 IP 区分地区，且不跟随第三方重定向', async () => {
+  const lookup = async metrics => (await mf.dispatchFetch('https://example.test/lookup', {
+    method: 'POST', body: JSON.stringify(metrics)
+  })).json();
+  assert.equal(await lookup({ ip_v4: '223.5.5.5' }), 'CN');
+  assert.equal(await lookup({ ip_v4: ip }), 'US');
+  assert.equal(await lookup({ ip_v6: ipv6 }), 'US');
+  assert.equal(await lookup({ ip_v4: '1.1.1.1' }), '');
+  assert.deepEqual(outbound, ['223.5.5.5', ip, ipv6, '1.1.1.1'].map(address => `https://api.ip.sb/geoip/${address}`));
+});
 
 test('公网地址规范化，排除私网、文档地址、占位符、畸形输入和伪装成 IPv6 的私网', () => {
   assert.equal(publicGeoIp(' 8.8.8.8 '), ip);
@@ -176,6 +208,20 @@ test('同一 IP 并发刷新只请求一次，换 IP 后重新定位，过期刷
   const changed = await getRegionLookup(db, { ip_v4: '1.1.1.1' });
   assert.equal(changed.region, '');
   assert.equal(await changed.refresh(), 'US');
+});
+
+test('旧版空结果立即重试，不打断正在查询的短租约和已有地区', async () => {
+  const now = Date.now();
+  const retry = now + 28 * 60 * 1000;
+  await db.prepare(`
+    INSERT INTO geoip_cache (ip, region, expires_at, retry_at)
+    VALUES (?, '', 0, ?), (?, '', 0, ?), (?, 'DE', ?, ?)
+  `).bind(ip, retry, ipv6, now + 15000, '1.1.1.1', now - 1000, retry).run();
+  const lookup = await getRegionLookup(db, { ip_v4: ip });
+  assert.equal(await lookup.refresh(), 'JP');
+  assert.equal((await getRegionLookup(db, { ip_v6: ipv6 })).refresh, undefined);
+  assert.deepEqual(await getRegionLookup(db, { ip_v4: '1.1.1.1' }), { region: 'DE' });
+  assert.deepEqual(calls, [`https://api.ip.sb/geoip/${ip}`]);
 });
 
 test('第三方响应不可用时保留 Cloudflare 地区，失败记录可跨实例限频', async () => {

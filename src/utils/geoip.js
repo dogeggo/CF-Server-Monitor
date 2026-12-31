@@ -1,8 +1,9 @@
-import { loadSiteSettings } from './settings.js';
+import { debug, loadSiteSettings } from './settings.js';
 
 const CACHE_TTL = 7 * 24 * 60 * 60 * 1000;
 const RETRY_DELAY = 30 * 60 * 1000;
 const LOOKUP_TIMEOUT = 3000;
+const LEASE_TTL = 15000;
 const MAX_CACHE_SIZE = 2000;
 const cache = new Map();
 
@@ -80,6 +81,13 @@ async function readCache(db, ip) {
     row = await read();
   }
   if (!row) return { region: '', expires_at: 0, retry_at: 0 };
+  // 旧版在 Workers 构造请求时就失败，留下 30 分钟的空结果。按 IP 解锁一次，
+  // 保留正在执行的短租约、已有地区以及新版的正常失败缓存。
+  if (!row.region && row.expires_at === 0 && row.retry_at > now + LEASE_TTL) {
+    await db.prepare("UPDATE geoip_cache SET retry_at = 0 WHERE ip = ? AND region = '' AND expires_at = 0 AND retry_at = ?")
+      .bind(ip, row.retry_at).run();
+    row.retry_at = 0;
+  }
   if (row.expires_at + CACHE_TTL <= now) row.region = '';
   remember(ip, row);
   return row;
@@ -89,15 +97,21 @@ async function fetchRegion(ip) {
   try {
     const response = await fetch(`https://api.ip.sb/geoip/${ip}`, {
       headers: { Accept: 'application/json' },
-      redirect: 'error',
+      // 项目的 Workers 兼容日期不支持 redirect: 'error'。手动处理并拒绝所有 3xx。
+      redirect: 'manual',
       signal: AbortSignal.timeout(LOOKUP_TIMEOUT)
     });
-    if (!response.ok) return '';
+    if (!response.ok) {
+      debug('[GeoIP] IP.SB HTTP', response.status);
+      return '';
+    }
     const data = await response.json();
     if (publicGeoIp(data.ip) !== ip || typeof data.country_code !== 'string') return '';
     const region = data.country_code.trim().toUpperCase();
     return /^[A-Z]{2}$/.test(region) && region !== 'XX' ? region : '';
-  } catch {
+  } catch (error) {
+    // 错误消息可能含查询地址，只记录异常类型。
+    debug('[GeoIP] IP.SB 查询失败', error?.name);
     return '';
   }
 }
@@ -105,7 +119,7 @@ async function fetchRegion(ip) {
 async function refreshRegion(db, ip, previous) {
   const now = Date.now();
   // HTTP Worker 与上报 DO 共享 D1。仅抢到短期租约的一方发起外部请求。
-  const lease = now + 15000;
+  const lease = now + LEASE_TTL;
   const claim = await db.prepare(`
     INSERT INTO geoip_cache (ip, expires_at, retry_at) VALUES (?, 0, ?)
     ON CONFLICT(ip) DO UPDATE SET retry_at = excluded.retry_at
@@ -114,11 +128,13 @@ async function refreshRegion(db, ip, previous) {
   if (!claim.meta.changes) return (await readCache(db, ip)).region;
 
   const region = await fetchRegion(ip);
-  const row = {
-    region: region || previous.region,
-    expires_at: region ? Date.now() + CACHE_TTL : previous.expires_at,
-    retry_at: region ? 0 : Date.now() + RETRY_DELAY
-  };
+  // 无可用地区时短期缓存空结果；有旧值时保留原有效期，单独延迟重试。
+  const retryAt = Date.now() + RETRY_DELAY;
+  const row = region
+    ? { region, expires_at: Date.now() + CACHE_TTL, retry_at: 0 }
+    : previous.region
+      ? { ...previous, retry_at: retryAt }
+      : { region: '', expires_at: retryAt, retry_at: 0 };
   const result = await db.prepare(`
     UPDATE geoip_cache SET region = ?, expires_at = ?, retry_at = ? WHERE ip = ? AND retry_at = ?
   `).bind(row.region, row.expires_at, row.retry_at, ip, lease).run();
