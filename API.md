@@ -518,7 +518,8 @@ CORS_ALLOWED_ORIGINS=https://status.example.com,https://admin.example.com
 
 1. `POST /update` 的 `metrics_history` 只写入本次请求中最新的一个样本；`wss://.../update` 首条成功指标立即写入一次，后续按服务器 `report_interval` 最多写入一次 D1。
 2. 触发 Durable Object `MetricsBroadcaster` 内部广播，统一发送 `{type:"batchUpdate", ts, updates:[...]}` 格式，前端按样本时间逐个回放。
-3. 写入 `request.cf.country`（或 `cf-ipcountry` Header）作为该条记录的 `region` 字段。~~服务端会统一转大写。~~ **2026-07-26 修订**：当前按原值入库；Cloudflare 的国家代码通常为大写，但自定义回退 Header 不会被规范化。
+3. 默认从 `request.cf.country` 或 `CF-IPCountry` 取得 `region`，WSS 取握手时的来源地区。启用 `region_source: "server_ip"` 后，未手动指定地区的服务器优先按探针上报的公网 IPv4、其次按公网 IPv6 查询 IP.SB。跳过私网、保留地址、`0`、`1` 和请求来源补位地址。
+4. 查询结果按 IP 在内存和 D1 的 `geoip_cache` 表缓存 7 天。首次上报先按 Cloudflare 来源保存，后台查询成功后回填该条记录。查询失败后 30 分钟再试，期间优先沿用同一 IP 的近期结果，其次使用 Cloudflare。手动设置的 `servers.region` 始终优先用于展示。
 
 ***
 
@@ -1408,7 +1409,7 @@ Header：`X-Turnstile-Token: <token>`（当 `site_options.turnstile_enabled` 或
 **字段分类**：
 
 - `APPEARANCE_FIELDS`（写入 `appearance_options` JSON）：`site_title`、`custom_bg`、`custom_bg_mobile`、`favicon`、`custom_head`、`custom_script`、`csp_static`、`csp_api`、`display_mode`、`preferred_theme`、`default_language`、`theme_options`
-- `SITE_FIELDS`（写入 `site_options` JSON）：`auto_discovery`（站点级自动发现开关，`'true'|'false'`，默认 `'false'`，详见 [§1.1](#11-post-update---指标上报agent-入口)）、`is_public`、`show_price`、`show_expire`、`show_tf`、`wss_report_enabled`、`wss_report_hours`、`frontend_ws_timeout_minutes`、`long_history_points`、通知、Turnstile、账号、Cloudflare、Ping 节点及其显示名称（`custom_ct_name`、`custom_cu_name`、`custom_cm_name`、`custom_bd_name`）、`expire_reminder`、`notification_timezone`、`expire_notification_time`、`theme_url`、历史优化字段等站点级配置。`wss_report_hours` 是允许 Agent WSS 上报的 UTC 小时数组（`0-23`）；缺失时默认全天，空数组表示所有时段均关闭
+- `SITE_FIELDS`（写入 `site_options` JSON）：`region_source`、`auto_discovery`（站点级自动发现开关，`'true'|'false'`，默认 `'false'`，详见 [§1.1](#11-post-update---指标上报agent-入口)）、`is_public`、`show_price`、`show_expire`、`show_tf`、`wss_report_enabled`、`wss_report_hours`、`frontend_ws_timeout_minutes`、`long_history_points`、通知、Turnstile、账号、Cloudflare、Ping 节点及其显示名称（`custom_ct_name`、`custom_cu_name`、`custom_cm_name`、`custom_bd_name`）、`expire_reminder`、`notification_timezone`、`expire_notification_time`、`theme_url`、历史优化字段等站点级配置。`wss_report_hours` 是允许 Agent WSS 上报的 UTC 小时数组（`0-23`）；缺失时默认全天，空数组表示所有时段均关闭
 - 任何未列出的字段会被忽略
 
 **特殊处理**：
@@ -1945,7 +1946,7 @@ UUID 缺失或格式非法时返回 `400 { "error": "invalidServerId", "code": 4
 | `os`                                          | string             | OS 名称                     |
 | `kernel_version`                              | string             | 内核版本                    |
 | `agent_version`                               | string             | 最新一次上报的探针版本号              |
-| `region`                                      | string             | `request.cf.country` 或 `cf-ipcountry` 的原始值；通常为大写两字母国家/地区代码 |
+| `region`                                      | string             | 展示时优先使用手动地区代码，其次使用 `region_source` 决定的自动地区，通常为两位大写国家/地区代码 |
 | `ip_v4`                                       | string `"0"`/`"1"` | 公共 REST 接口仅返回 IPv4 可达性，不暴露公网地址 |
 | `ip_v6`                                       | string `"0"`/`"1"` | 公共 REST 接口仅返回 IPv6 可达性，不暴露公网地址 |
 | `boot_time`                                   | string             | 启动时间（毫秒）                  |
@@ -1984,6 +1985,7 @@ UUID 缺失或格式非法时返回 `400 { "error": "invalidServerId", "code": 4
   theme_options: Record<string, unknown>,
   theme_url: string,             // 第三方主题商店 URL；为空使用内置主题
   auto_discovery: 'true' | 'false', // 默认 'false'；开启后空 id 的 POST /update 会自动建号
+  region_source: 'cloudflare' | 'server_ip', // 默认 cloudflare，server_ip 允许后端将探针上报的公网 IP 发送给 IP.SB
   is_public: 'true' | 'false',
   show_price: 'true' | 'false',
   show_expire: 'true' | 'false',

@@ -366,6 +366,14 @@ npm run build:github-page
 | Database | Upgrade database, clear history |
 | Cloudflare usage | Query D1 row reads/writes and Workers requests |
 
+### Server region detection
+
+Under **Settings → Display Options → Server region detection**, choose a source and save. The default uses the reporting location detected by Cloudflare. If reports pass through a relay or proxy, choose **Server public IP (IP.SB)**. A manually assigned region takes priority and skips third-party lookups for that server.
+
+When enabled, the backend sends the public IP reported by the agent to `api.ip.sb`, trying IPv4 first and IPv6 if needed. Results are cached in memory and D1 for 7 days. Failed lookups retry after 30 minutes, using a recent result for the same IP or falling back to Cloudflare. Private addresses and reachability markers are skipped. Public dashboard APIs continue to hide IP addresses.
+
+HTTP and WSS apply this setting when saving new metrics. The first lookup runs in the background. Allow up to 2 minutes for settings caches to refresh, then reload the dashboard after the next saved report. Older records are left unchanged.
+
 ### iOS Scriptable Widget
 
 The project includes [scripts/ios-scriptable-widget.js](scripts/ios-scriptable-widget.js), which can show a single server on the iPhone home screen.

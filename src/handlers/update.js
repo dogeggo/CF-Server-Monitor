@@ -622,7 +622,7 @@ async function handleUpdateCore(request, env, ctx, discovery, authState = null) 
     }
     if (authState) authState.ok = true;
 
-    let regionCode = request.cf?.country || request.headers?.get('cf-ipcountry') || '';
+    const regionCode = request.cf?.country || request.headers?.get('cf-ipcountry') || '';
     const agentVersion = normalizeAgentVersion(request.headers.get('X-Agent-Version'));
 
     const normalizedRequestId = typeof requestedId === 'string' ? requestedId.trim() : '';
@@ -755,7 +755,8 @@ async function handleUpdateCore(request, env, ctx, discovery, authState = null) 
       historyMetrics,
       regionCode,
       latestSample.ts,
-      agentVersion
+      agentVersion,
+      { ctx, reportedMetrics: latestMetrics, manualRegion: serverDetail.region }
     );
 
     const broadcastSamples = toBroadcastSamples(id, samples, regionCode, agentVersion, latestMetrics);

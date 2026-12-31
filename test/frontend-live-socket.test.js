@@ -35,9 +35,10 @@ class FakeWebSocket {
 
 test('frontend WebSocket closes at its lifetime limit without reconnecting', async () => {
   const vite = await createServer({
+    configFile: false, // 单元测试不加载开发服务器的本地证书插件。
     appType: 'custom',
     logLevel: 'silent',
-    server: { middlewareMode: true }
+    server: { middlewareMode: true, ws: false }
   })
   const { createLiveSocket, normalizeLiveSocketTimeoutMinutes } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
   const originalWindow = globalThis.window

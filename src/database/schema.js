@@ -3,6 +3,7 @@ import { saveSiteOptions, debug, normalizeLongHistoryPoints, DEFAULT_LONG_HISTOR
 import { attachDiskMetricsObject, flattenDiskMetrics, isDisabledProbeMetric, normalizeProbeMetricRow } from '../utils/metrics.js';
 import { ensureServerOptimization, buildHistoryId, getServerHistoryInfo, getHistoryIdRange } from './indexOptimization.js';
 import { addHistoryColumns } from './updateDatabase.js';
+import { clearGeoIpCache, createGeoIpTable, getRegionLookup } from '../utils/geoip.js';
 import {
   buildSparseHistoryQuery,
   shouldUseSparseHistorySampling
@@ -119,6 +120,7 @@ export async function initDatabase(db) {
 
     // 确保 metrics_history 表存在（主键 id 已编码分区与时间，无需二级索引）
     await db.prepare(createHistoryTableSql('metrics_history')).run();
+    await createGeoIpTable(db);
 
     debug('✅ 数据库初始化完成');
     dbInitialized = true;
@@ -136,6 +138,8 @@ export async function clearHistory(db) {
 
     await db.prepare(`DROP TABLE IF EXISTS metrics_history_old`).run();
     debug('✅ 已删除 metrics_history_old 表');
+    await db.prepare('DROP TABLE IF EXISTS geoip_cache').run();
+    clearGeoIpCache();
     
     dbInitialized = false;
     
@@ -577,6 +581,9 @@ export async function weeklyCleanup(db) {
     await initDatabase(db);
 
     debug('[Cleanup] 已创建新的 metrics_history 表');
+    // 保留一周过期结果供服务暂不可用时使用，并清理不再上报的地址。
+    await db.prepare('DELETE FROM geoip_cache WHERE MAX(expires_at, retry_at) < ?')
+      .bind(Date.now() - 7 * 24 * 60 * 60 * 1000).run();
     
     return {
       success: true,
@@ -588,7 +595,9 @@ export async function weeklyCleanup(db) {
   }
 }
 
-export async function saveMetricsHistory(db, serverId, historyPartitionId, metrics, regionCode = '', timestamp = null, agentVersion = '') {
+export async function saveMetricsHistory(
+  db, serverId, historyPartitionId, metrics, regionCode = '', timestamp = null, agentVersion = '', lookupOptions = null
+) {
   const historyId = buildHistoryId(historyPartitionId, timestamp);
   const rawTimestamp = Number(timestamp);
   const now = Number.isFinite(rawTimestamp) && rawTimestamp > 0
@@ -609,6 +618,17 @@ export async function saveMetricsHistory(db, serverId, historyPartitionId, metri
     if (Number.isNaN(num)) return null;
     return Math.max(0, Math.min(100, num));
   };
+
+  let lookup = {};
+  if (lookupOptions) {
+    try {
+      lookup = await getRegionLookup(db, lookupOptions.reportedMetrics, lookupOptions.manualRegion);
+      regionCode = lookup.region || regionCode;
+    } catch {
+      // 地区缓存不可用时按 Cloudflare 来源落库，监控上报照常进行。
+      debug('[GeoIP] 读取地区缓存失败');
+    }
+  }
 
   const insertHistoryRow = async () => {
     const diskMetrics = flattenDiskMetrics(metrics);
@@ -674,6 +694,18 @@ export async function saveMetricsHistory(db, serverId, historyPartitionId, metri
     parseFloat(metrics.net_rx_monthly) || 0,
     parseFloat(metrics.net_tx_monthly) || 0
     ).run();
+
+    if (lookup.refresh) {
+      // 首次识别不阻塞上报。仅回填这条已成功插入的记录，避免覆盖换 IP 后的新上报。
+      const task = lookup.refresh().then(async region => {
+        if (!region || region === regionCode) return;
+        await db.prepare('UPDATE metrics_history SET region = ? WHERE id = ? AND server_id = ? AND timestamp = ?')
+          .bind(region, historyId, serverId, now).run();
+        const cached = getLatestMetricsCache().cache?.get(serverId);
+        if (cached?.timestamp === now) cached.region = region;
+      }).catch(() => debug('[GeoIP] 后台刷新地区失败'));
+      lookupOptions.ctx?.waitUntil?.(task);
+    }
   };
 
   try {

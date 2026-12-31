@@ -207,6 +207,19 @@
           </div>
         </div>
 
+        <div class="form-row">
+          <div class="form-group flex-1">
+            <label class="form-label" for="cfg_region_source">{{ trans.regionSource }}</label>
+            <select id="cfg_region_source" class="form-select" v-model="settings.region_source" aria-describedby="region_source_hint">
+              <option value="cloudflare">{{ trans.regionSourceCloudflare }}</option>
+              <option value="server_ip">{{ trans.regionSourceServerIp }}</option>
+            </select>
+            <div id="region_source_hint" class="text-muted text-sm">
+              {{ settings.region_source === 'server_ip' ? trans.regionSourceServerIpHint : trans.regionSourceCloudflareHint }}
+            </div>
+          </div>
+        </div>
+
         <div v-if="settings.wss_report_enabled" class="wss-schedule">
           <div class="wss-schedule-header">
             <div>

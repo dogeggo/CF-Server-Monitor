@@ -802,6 +802,7 @@ export class MetricsBroadcaster {
       serverId,
       historyPartitionId: serverDetail.history_partition_id,
       regionCode: attachment.region || '',
+      manualRegion: serverDetail.region,
       agentVersion,
       reportIntervalMs,
       wssReportIntervalMs,
@@ -1307,7 +1308,8 @@ export class MetricsBroadcaster {
         metrics,
         payload.regionCode,
         payload.timestamp,
-        payload.agentVersion
+        payload.agentVersion,
+        { ctx: this.state, reportedMetrics: payload.metrics, manualRegion: payload.manualRegion }
       );
       // 月流量阈值告警：写入成功后台非阻塞执行（waitUntil），不阻塞 WebSocket 消息循环
       if (typeof this.state?.waitUntil === 'function') {
@@ -1445,6 +1447,7 @@ export class MetricsBroadcaster {
       metrics: latestMetrics,
       historyAggregate,
       regionCode: context.regionCode,
+      manualRegion: context.manualRegion,
       timestamp: latestSample.ts,
       agentVersion: context.agentVersion,
       reportIntervalMs: context.reportIntervalMs

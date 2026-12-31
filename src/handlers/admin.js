@@ -1,7 +1,7 @@
 import { buildAuthCookie, buildClearAuthCookie, buildUaCookie, buildClearUaCookie, checkAuth, simpleAuthResponse, validateCredentials, generateToken, hasAppPasswordAccess } from '../middleware/auth.js';
 import { getLatestMetricsForAllServers } from '../database/schema.js';
 import { getAllServers, clearServersListCache } from '../utils/cache.js';
-import { clearAppearanceSettingsCache, isValidThemeOptions, isWssReportConfigured, isWssReportEnabled, normalizeBooleanSetting, normalizeDefaultLanguage, normalizeDisplayMode, normalizeExpireNotificationTime, normalizeExpireReminder, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, normalizeNotificationLanguage, normalizeNotificationTemplate, normalizeNotificationTimezone, normalizeNotificationWebhookBody, normalizeNotificationWebhookFormat, normalizeNotificationWebhookHeaders, normalizeNotificationWebhookMethod, normalizePreferredTheme, normalizeResourceAlertRules, normalizeTgNotify, normalizeWssReportHours, saveSiteOptions, saveAppearanceOptions, saveThemeOptions, validateAppPassword, validateUserAgent, SITE_FIELDS, APPEARANCE_FIELDS, IMPORTABLE_SITE_FIELDS, IMPORTABLE_APPEARANCE_FIELDS, loadSiteSettings, loadAppearanceOptions } from '../utils/settings.js';
+import { clearAppearanceSettingsCache, isValidThemeOptions, isWssReportConfigured, isWssReportEnabled, normalizeBooleanSetting, normalizeDefaultLanguage, normalizeDisplayMode, normalizeExpireNotificationTime, normalizeExpireReminder, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, normalizeNotificationLanguage, normalizeNotificationTemplate, normalizeNotificationTimezone, normalizeNotificationWebhookBody, normalizeNotificationWebhookFormat, normalizeNotificationWebhookHeaders, normalizeNotificationWebhookMethod, normalizePreferredTheme, normalizeRegionSource, normalizeResourceAlertRules, normalizeTgNotify, normalizeWssReportHours, saveSiteOptions, saveAppearanceOptions, saveThemeOptions, validateAppPassword, validateUserAgent, SITE_FIELDS, APPEARANCE_FIELDS, IMPORTABLE_SITE_FIELDS, IMPORTABLE_APPEARANCE_FIELDS, loadSiteSettings, loadAppearanceOptions } from '../utils/settings.js';
 import { mergeMetricsIntoServer } from '../utils/metrics.js';
 import { normalizePctOrNull } from '../utils/traffic.js';
 import { verifyTurnstileToken, hashPassword } from '../utils/common.js';
@@ -1046,6 +1046,8 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
             siteOptions[field] = normalizeWssReportHours(settings[field]);
           } else if (field === 'auto_discovery') {
             siteOptions[field] = normalizeBooleanSetting(settings[field]);
+          } else if (field === 'region_source') {
+            siteOptions[field] = normalizeRegionSource(settings[field]);
           } else if (field === 'show_three_net_details') {
             siteOptions[field] = normalizeBooleanSetting(settings[field]);
           } else if (field === 'notification_timezone') {
@@ -1085,17 +1087,18 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
       } catch (e) {
         console.error('[settings-save] 保存设置后补列失败:', e);
       }
-      const shouldCloseAgentWssReports = !isWssReportEnabled({ ...sys, ...siteOptions });
+      const shouldCloseAgentWssReports = (
+        settings.wss_report_enabled !== undefined || settings.wss_report_hours !== undefined
+      ) && !isWssReportEnabled({ ...sys, ...siteOptions });
       // Keep existing states on rule edits so threshold increases can emit recovery notifications.
       // checkResourceAlerts prunes states for removed rules or servers on the next evaluation.
       if (hasResourceAlertRulesInput && !resourceAlertEnabled) {
         await clearResourceAlertState(env.DB);
       }
+      const regionSourceChanged = siteOptions.region_source !== undefined && siteOptions.region_source !== sys.region_source;
       Object.assign(sys, shouldSaveAppearanceOptions ? appearanceOptions : {}, siteOptions);
-      if (shouldCloseAgentWssReports && (
-        settings.wss_report_enabled !== undefined ||
-        settings.wss_report_hours !== undefined
-      )) {
+      // 让已建立的 WSS 连接也刷新站点设置，无需重新连接。
+      if (regionSourceChanged || shouldCloseAgentWssReports) {
         scheduleAgentReportModeChanged(env, ctx);
       }
       return createSuccessResponse({
@@ -1475,7 +1478,7 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
         importedSite &&
         typeof importedSite === 'object' &&
         !Array.isArray(importedSite) &&
-        ('wss_report_enabled' in importedSite || 'wss_report_hours' in importedSite)
+        ('wss_report_enabled' in importedSite || 'wss_report_hours' in importedSite || 'region_source' in importedSite)
       );
       if (settingsResult.imported && reportModeChanged) {
         scheduleAgentReportModeChanged(env, ctx);
